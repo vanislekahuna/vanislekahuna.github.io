@@ -1,4 +1,5 @@
 import logging
+import json
 import requests
 import os
 import sys
@@ -136,6 +137,95 @@ def bc_alerts_api():
     except Exception as e:
         print(f"ERROR: An unexpected error occurred - {str(e)}")
         return gpd.GeoDataFrame()
+
+
+def load_transmission_lines():
+    """Load cached transmission lines, or return an empty layer if unavailable."""
+    path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "data", "transmission_lines.geojson")
+    )
+    empty_lines = gpd.GeoDataFrame(
+        {"geometry": []}, geometry="geometry", crs="EPSG:4326"
+    )
+
+    if not os.path.exists(path):
+        logger.warning(
+            "Transmission-line cache missing at %s; continuing without transmission lines",
+            path,
+        )
+        return empty_lines
+
+    try:
+        with open(path, encoding="utf-8") as source_file:
+            geojson = json.load(source_file)
+        if (
+            not isinstance(geojson, dict)
+            or geojson.get("type") != "FeatureCollection"
+            or not isinstance(geojson.get("features"), list)
+        ):
+            raise ValueError("Expected a GeoJSON FeatureCollection")
+        lines_gdf = gpd.GeoDataFrame.from_features(
+            geojson["features"], crs="EPSG:4326"
+        )
+        if "geometry" not in lines_gdf.columns:
+            return empty_lines
+        if lines_gdf.crs is None:
+            lines_gdf = lines_gdf.set_crs("EPSG:4326")
+        else:
+            lines_gdf = lines_gdf.to_crs("EPSG:4326")
+        return lines_gdf
+    except Exception as exc:
+        logger.error("Could not load transmission-line cache %s: %s", path, exc)
+        return empty_lines
+
+
+def flag_lines_in_evacuations(lines_gdf, poly_geodf):
+    """Flag lines intersecting evacuation polygons without modifying the polygons."""
+    lines = lines_gdf.copy()
+    if lines.empty:
+        lines["in_evacuation"] = pd.Series(index=lines.index, dtype=bool)
+        return lines
+
+    if poly_geodf is None or poly_geodf.empty or "geometry" not in poly_geodf.columns:
+        lines["in_evacuation"] = False
+        return lines
+
+    original_index = lines.index
+    lines = lines.reset_index(drop=True)
+    try:
+        target_crs = poly_geodf.crs if poly_geodf.crs is not None else lines.crs
+        if target_crs is None:
+            target_crs = "EPSG:4326"
+
+        lines_for_join = lines
+        if lines_for_join.crs is None:
+            lines_for_join = lines_for_join.set_crs(target_crs)
+        elif lines_for_join.crs != target_crs:
+            lines_for_join = lines_for_join.to_crs(target_crs)
+
+        join_lines = lines_for_join[["geometry"]].copy().reset_index(drop=True)
+        join_lines["_line_position"] = np.arange(len(join_lines))
+        polygons = poly_geodf[["geometry"]].copy().reset_index(drop=True)
+        joined = gpd.sjoin(
+            join_lines,
+            polygons,
+            how="left",
+            predicate="intersects",
+        )
+        matched_positions = joined.loc[
+            joined["index_right"].notna(), "_line_position"
+        ].unique()
+        flags = np.zeros(len(lines), dtype=bool)
+        flags[matched_positions.astype(int)] = True
+        lines["in_evacuation"] = flags
+    except Exception as exc:
+        logger.error(
+            "Could not compare transmission lines with evacuation zones: %s", exc
+        )
+        lines["in_evacuation"] = False
+
+    lines.index = original_index
+    return lines
 
 
 def retrieve_site_data():

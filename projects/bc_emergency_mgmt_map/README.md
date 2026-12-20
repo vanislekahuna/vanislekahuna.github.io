@@ -17,6 +17,7 @@ View the product at: [vanislekahuna-github-io.onrender.com](https://vanislekahun
 - **Smart Filtering**: Filter sites by city, event type, event name, or affected status
 - **Dynamic Metrics**: Real-time cards showing total sites and capacity
 - **Spatial Analysis**: Point-in-polygon detection to identify sites within emergency boundaries
+- **Transmission Lines**: Cached BC electrical transmission lines with evacuation-zone highlighting
 - **Responsive Design**: Dark mode interface optimized for desktop and mobile
 - **Auto-Zoom**: Map automatically centers on filtered results
 
@@ -29,6 +30,7 @@ View the product at: [vanislekahuna-github-io.onrender.com](https://vanislekahun
 - **Data Sources**: 
   - BC Emergency Management API (real-time)
   - GitHub-hosted site data (CSV)
+  - BC Data Catalogue transmission lines (locally cached GeoJSON)
 - **Deployment**: Render (eu-central-1)
 
 
@@ -65,6 +67,12 @@ bc_emergency_mgmt_map/
 │   ├── app.py              # Main Dash application
 │   └── utils.py            # Helper functions (API calls, spatial analysis)
 │
+├── scripts/
+│   └── fetch_transmission_lines.py  # Manual WFS cache refresh
+│
+├── data/
+│   └── transmission_lines.geojson   # Cached transmission-line layer
+│
 ├── requirements.txt        # Python dependencies
 ├── runtime.txt            # Python version for deployment
 ├── render.yaml            # Render deployment configuration
@@ -83,6 +91,8 @@ bc_emergency_mgmt_map/
 - `bc_alerts_api()`: Fetches emergency events from BC API
 - `retrieve_site_data()`: Loads evacuation site data from CSV
 - `check_sites_in_emergencies()`: Performs spatial join to identify affected sites
+- `load_transmission_lines()`: Loads the local transmission-line GeoJSON in EPSG:4326
+- `flag_lines_in_evacuations()`: Flags lines intersecting evacuation polygons
 
 --
 
@@ -432,6 +442,32 @@ Both callbacks return → UI updates
 2. Push changes
 3. Dashboard automatically uses updated data on next load
 
+
+## Transmission Lines
+
+### Data Source and Local Cache
+
+- **Source**: [BC Data Catalogue - BC Transmission Lines](https://catalogue.data.gov.bc.ca/dataset/bc-transmission-lines)
+- **WFS endpoint**: `https://openmaps.gov.bc.ca/geo/pub/WHSE_BASEMAPPING.GBA_TRANSMISSION_LINES_SP/ows`
+- **Cached file**: `data/transmission_lines.geojson` (EPSG:4326)
+- The Dash app reads only the local cache at runtime. It does not contact `openmaps.gov.bc.ca`, so no additional Render outbound domain is required.
+- Voltage attributes are stripped from the public layer by agreement with BC Hydro. Hover text includes the non-null attributes that are available, such as circuit name, owner, length, and source date.
+
+### Manual Refresh
+
+From `projects/bc_emergency_mgmt_map`, run:
+
+```bash
+python scripts/fetch_transmission_lines.py
+```
+
+The script uses request timeouts and `startIndex`/`count` pagination, validates the GeoJSON features, checks coordinates against rough BC bounds, and swaps apparent latitude/longitude axis order before saving. It retains every fetched feature and rounds coordinates to five decimal places to limit map payload size. The map uses two aggregated line traces and attaches full hover text at one representative point per segment instead of duplicating it at every vertex. The script prints the final feature count and file size. Run it manually when the source data needs refreshing, then commit the updated GeoJSON; there is no automated or runtime fetch.
+
+### Evacuation-Zone Highlighting
+
+All cached lines are always drawn as a thin, low-opacity blue base layer (`rgba(0,174,255,0.35)`, width 1). Checking **Display evacuation zones** adds a width-3 `#f5d5b5` overlay only for lines whose `in_evacuation` flag is true. Unchecking the box removes the overlay and restores the base-only view. The existing map callback and toggle control this behavior; no separate map or toggle is used.
+
+The footer includes the attribution: “Contains data licensed under the Open Government Licence - British Columbia”, with a link to the BC Data Catalogue dataset page.
 
 ## Deployment
 
