@@ -904,8 +904,8 @@ def update_map_and_table(city_filter, event_type_filter, facility_type_filter,
         fig.add_trace(
             transmission_line_trace(
                 transmission_lines,
-                color='rgba(0,174,255,0.35)',
-                width=1,
+                color='#64748B',
+                width=2,
                 name='BC transmission lines'
             )
         )
@@ -960,7 +960,7 @@ def update_map_and_table(city_filter, event_type_filter, facility_type_filter,
                 transmission_line_trace(
                     highlighted_lines,
                     color=COLORS['lycanroc'],
-                    width=3,
+                    width=4,
                     name='Transmission lines in evacuation zones'
                 )
             )
