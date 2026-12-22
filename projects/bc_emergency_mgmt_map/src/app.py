@@ -23,19 +23,26 @@ print("Fetching emergency data...")
 poly_geodf = bc_alerts_api()
 print(f"✓ Got {len(poly_geodf)} emergency events")
 
+print("Fetching current wildfire perimeters...")
+wildfire_geodf = filter_active_wildfires(bc_wildfires_api())
+print(f"✓ Got {len(wildfire_geodf)} current wildfire perimeters")
+
 print("Fetching sites data...")
 sites_df = retrieve_site_data()
 print(f"✓ Got {len(sites_df)} sites")
 
 print("Checking affected sites...")
-sites_with_events = check_sites_in_emergencies(sites_df, poly_geodf)
+sites_with_events = check_sites_in_emergencies(sites_df, poly_geodf, wildfire_geodf)
 
 print("Loading transmission lines...")
 transmission_lines = load_transmission_lines()
-transmission_lines = flag_lines_in_evacuations(transmission_lines, poly_geodf)
+transmission_lines = flag_lines_in_emergencies(
+    transmission_lines, poly_geodf, wildfire_geodf
+)
 print(f"✓ Got {len(transmission_lines)} transmission lines")
 if not transmission_lines.empty:
     print(f"✓ {int(transmission_lines['in_evacuation'].sum())} lines intersect evacuation zones")
+    print(f"✓ {int(transmission_lines['in_wildfire'].sum())} lines intersect wildfire perimeters")
 
 print("✓ Initialization complete")
 
@@ -50,6 +57,14 @@ EVENT_COLORS = {
     'Alert': 'rgb(246, 200, 176)',
     'Order': 'rgb(251, 159, 157)',
 }
+
+FIRE_LINE_COLOR = 'red'
+FIRE_STATUS_FILL_COLORS = {
+    'out of control': 'rgba(255, 0, 0, 0.35)',
+    'being held': 'rgba(255, 255, 0, 0.35)',
+    'under control': 'rgba(0, 128, 0, 0.35)',
+}
+FIRE_DEFAULT_FILL = 'rgba(128, 128, 128, 0.25)'
 
 COLORS = {
     'dark_bg': '#00060e',
@@ -655,15 +670,31 @@ app.layout = html.Div([
         ),
         html.Div([
             html.Span(
-                'Contains data licensed under the Open Government Licence - British Columbia. ',
+                'Contains data licensed under the Open Government Licence - British Columbia Data Catalogue: ',
                 style={'color': COLORS['dark_text']}
             ),
             html.A(
-                'BC Data Catalogue: BC Transmission Lines',
+                'BC Evacuation Ordera and Alerts',
+                href='https://catalogue.data.gov.bc.ca/dataset/evacuation-orders-and-alerts',
+                target='_blank',
+                rel='noopener noreferrer',
+                style={'color': COLORS['blue']}
+            ),
+            html.Span(' | ', style={'color': COLORS['dark_text']}),
+            html.A(
+                'BC Transmission Lines',
                 href='https://catalogue.data.gov.bc.ca/dataset/bc-transmission-lines',
                 target='_blank',
                 rel='noopener noreferrer',
-                style={'color': COLORS['lycanroc']}
+                style={'color': COLORS['blue']}
+            ),
+            html.Span(' | ', style={'color': COLORS['dark_text']}),
+            html.A(
+                'BC Wildfire Fire Perimeters - Current',
+                href='https://catalogue.data.gov.bc.ca/dataset/bc-wildfire-fire-perimeters-current',
+                target='_blank',
+                rel='noopener noreferrer',
+                style={'color': COLORS['blue']}
             )
         ], style={
             'fontFamily': FONT_FAMILY_REGULAR,
@@ -679,7 +710,8 @@ app.layout = html.Div([
 
     # Hidden div to store data
     html.Div(id='emergency-data-store', style={'display': 'none'}),
-    html.Div(id='sites-data-store', style={'display': 'none'})
+    html.Div(id='sites-data-store', style={'display': 'none'}),
+    html.Div(id='wildfire-link-handler', style={'display': 'none'})
 ], 
 style={
     'backgroundColor': COLORS['dark_bg'],
@@ -708,7 +740,7 @@ def transmission_line_parts(geometry):
 def transmission_hover_text(row):
     details = []
     for column, value in row.items():
-        if column in {'geometry', 'in_evacuation'}:
+        if column in {'geometry', 'in_evacuation', 'in_wildfire', 'in_affected'}:
             continue
         if value is None:
             continue
@@ -752,6 +784,112 @@ def transmission_line_trace(lines_gdf, color, width, name):
     )
 
 
+def wildfire_polygon_parts(geometry):
+    if geometry is None or geometry.is_empty:
+        return []
+    if geometry.geom_type == 'Polygon':
+        return [geometry]
+    if geometry.geom_type == 'MultiPolygon':
+        return list(geometry.geoms)
+    print(f"Skipping non-polygon wildfire geometry: {geometry.geom_type}")
+    return []
+
+
+def wildfire_value_text(value):
+    if value is None:
+        return 'N/A'
+    try:
+        if pd.isna(value):
+            return 'N/A'
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def wildfire_date_text(value):
+    if wildfire_value_text(value) == 'N/A':
+        return 'N/A'
+    try:
+        timestamp = float(value)
+        if abs(timestamp) >= 100000000000:
+            timestamp /= 1000
+        return datetime.fromtimestamp(
+            timestamp, tz=ZoneInfo('UTC')
+        ).strftime('%Y-%m-%d %H:%M UTC')
+    except (TypeError, ValueError, OSError, OverflowError):
+        return str(value)
+
+
+def wildfire_hover_text(row):
+    fields = (
+        'FIRE_NUMBER',
+        'FIRE_SIZE_HECTARES',
+        'FIRE_STATUS',
+        'SOURCE',
+        'TRACK_DATE',
+        'LOAD_DATE',
+    )
+    details = [f"<b>LOCATION</b>: {wildfire_location_text(row)}"]
+    for field in fields:
+        value = row.get(field)
+        if field in {'TRACK_DATE', 'LOAD_DATE'}:
+            display_value = wildfire_date_text(value)
+        else:
+            display_value = wildfire_value_text(value)
+        details.append(f"<b>{field}</b>: {display_value}")
+    return '<br>'.join(details)
+
+
+def wildfire_status_fill(row):
+    status_value = row.get('FIRE_STATUS')
+    status = '' if status_value is None else str(status_value).strip().lower()
+    return FIRE_STATUS_FILL_COLORS.get(status, FIRE_DEFAULT_FILL)
+
+
+def wildfire_trace(row, geometry):
+    coordinates = list(geometry.exterior.coords)
+    if not coordinates:
+        return None
+    lons, lats = zip(*coordinates)
+    fire_url = row.get('FIRE_URL')
+    if not isinstance(fire_url, str):
+        fire_url = None
+    return go.Scattermapbox(
+        lon=list(lons),
+        lat=list(lats),
+        mode='lines',
+        fill='toself',
+        fillcolor=wildfire_status_fill(row),
+        line=dict(color=FIRE_LINE_COLOR, width=2),
+        name=f"Wildfire {row.get('FIRE_NUMBER')} ({row.get('FIRE_STATUS')})",
+        hoverinfo='text',
+        hovertext=wildfire_hover_text(row),
+        customdata=[fire_url] * len(lons),
+        showlegend=False
+    )
+
+
+app.clientside_callback(
+    r"""
+    function(clickData) {
+        if (!clickData || !clickData.points || clickData.points.length === 0) {
+            return window.dash_clientside.no_update;
+        }
+        let url = clickData.points[0].customdata;
+        while (Array.isArray(url)) {
+            url = url[0];
+        }
+        if (typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'))) {
+            window.open(url, '_blank', 'noopener,noreferrer');
+        }
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output('wildfire-link-handler', 'children'),
+    Input('emergency-map', 'clickData'),
+    prevent_initial_call=True
+)
+
 
 # ============================================================================
 # CALLBACKS
@@ -765,18 +903,26 @@ def transmission_line_trace(lines_gdf, color, width, name):
 )
 def refresh_emergency_data(n_clicks):
     """Refresh emergency data from API"""
-    global transmission_lines
+    global transmission_lines, wildfire_geodf
     # In real implementation, fetch from API here
     print("Fetching emergency data from function...")
     poly_geodf_new = bc_alerts_api()
+    print("Fetching current wildfire perimeters from function...")
+    wildfire_geodf = filter_active_wildfires(bc_wildfires_api())
     if not transmission_lines.empty:
-        transmission_lines = flag_lines_in_evacuations(
-            transmission_lines.drop(columns=['in_evacuation'], errors='ignore'),
-            poly_geodf_new
+        transmission_lines = flag_lines_in_emergencies(
+            transmission_lines.drop(
+                columns=['in_evacuation', 'in_wildfire', 'in_affected'],
+                errors='ignore'
+            ),
+            poly_geodf_new,
+            wildfire_geodf
         )
 
     print("Fetching site data from function...")
-    sites_with_events_new = check_sites_in_emergencies(sites_df, poly_geodf_new)
+    sites_with_events_new = check_sites_in_emergencies(
+        sites_df, poly_geodf_new, wildfire_geodf
+    )
 
     # Store as JSON
     poly_json = poly_geodf_new.to_json()
@@ -952,9 +1098,20 @@ def update_map_and_table(city_filter, event_type_filter, facility_type_filter,
                   )
                 )
 
+    if wildfire_geodf is not None:
+        for _, row in wildfire_geodf.iterrows():
+            status_value = row.get('FIRE_STATUS')
+            status = '' if status_value is None else str(status_value).strip().lower()
+            if status == 'out':
+                continue
+            for geom_part in wildfire_polygon_parts(row.geometry):
+                trace = wildfire_trace(row, geom_part)
+                if trace is not None:
+                    fig.add_trace(trace)
+
     if 'affected' in (affected_toggle or []) and not transmission_lines.empty:
         highlighted_lines = transmission_lines[
-            transmission_lines['in_evacuation'] == True
+            transmission_lines['in_affected'] == True
         ]
         if not highlighted_lines.empty:
             fig.add_trace(
@@ -962,7 +1119,7 @@ def update_map_and_table(city_filter, event_type_filter, facility_type_filter,
                     highlighted_lines,
                     color=COLORS['lycanroc'],
                     width=4,
-                    name='Transmission lines in evacuation zones'
+                    name='Transmission lines in affected areas'
                 )
             )
 

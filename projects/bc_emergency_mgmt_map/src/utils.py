@@ -139,6 +139,238 @@ def bc_alerts_api():
         return gpd.GeoDataFrame()
 
 
+WILDFIRE_API_URL = "https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_FirePerimeters_PublicView/FeatureServer/0/query"
+WILDFIRE_LOCATION_API_URL = "https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_ActiveFires_PublicView/FeatureServer/0/query"
+WILDFIRE_PAGE_SIZE = 1000
+WILDFIRE_LOCATION_FIELDS = (
+    "FIRE_YEAR",
+    "FIRE_NUMBER",
+    "GEOGRAPHIC_DESCRIPTION",
+)
+WILDFIRE_ATTRIBUTE_FIELDS = (
+    "OBJECTID",
+    "FIRE_YEAR",
+    "FIRE_NUMBER",
+    "FIRE_SIZE_HECTARES",
+    "FIRE_STATUS",
+    "SOURCE",
+    "TRACK_DATE",
+    "LOAD_DATE",
+    "FIRE_URL",
+)
+WILDFIRE_EVENT_FIELDS = (
+    "event_id",
+    "event_name",
+    "event_type",
+    "order_alert_status",
+)
+
+
+def _empty_wildfire_geodf():
+    empty = gpd.GeoDataFrame(
+        {"geometry": []}, geometry="geometry", crs="EPSG:4326"
+    )
+    for column in WILDFIRE_ATTRIBUTE_FIELDS + WILDFIRE_EVENT_FIELDS + ("GEOGRAPHIC_DESCRIPTION",):
+        empty[column] = pd.Series(dtype="object")
+    return empty
+
+
+def filter_active_wildfires(wildfire_geodf):
+    """Return only wildfire perimeters whose FIRE_STATUS is not Out."""
+    if wildfire_geodf is None:
+        return _empty_wildfire_geodf()
+    if wildfire_geodf.empty or "FIRE_STATUS" not in wildfire_geodf.columns:
+        return wildfire_geodf
+    statuses = (
+        wildfire_geodf["FIRE_STATUS"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.lower()
+    )
+    return wildfire_geodf.loc[statuses != "out"].copy()
+
+
+def wildfire_location_text(record):
+    """Return a plain-text incident location or N/A when unavailable."""
+    value = record.get("GEOGRAPHIC_DESCRIPTION")
+    if value is None:
+        return "N/A"
+    try:
+        if pd.isna(value):
+            return "N/A"
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() or "N/A"
+
+
+def _wildfire_location_key(record):
+    year = record.get("FIRE_YEAR")
+    number = record.get("FIRE_NUMBER")
+    return (
+        "" if year is None else str(year),
+        "" if number is None else str(number).strip().upper(),
+    )
+
+
+def bc_wildfire_locations_api():
+    """Retrieve optional incident locations keyed by fire year and number."""
+    params = {
+        "where": "1=1",
+        "outFields": ",".join(WILDFIRE_LOCATION_FIELDS),
+        "returnGeometry": "false",
+        "f": "json",
+        "orderByFields": "OBJECTID",
+        "resultRecordCount": WILDFIRE_PAGE_SIZE,
+    }
+    locations = {}
+    offset = 0
+    previous_page = None
+
+    try:
+        while True:
+            params["resultOffset"] = offset
+            response = requests.get(
+                WILDFIRE_LOCATION_API_URL,
+                params=params,
+                timeout=(10, 60),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Wildfire location API returned an invalid response")
+            if payload.get("error"):
+                raise ValueError(f"Wildfire location API error: {payload['error']}")
+            page = payload.get("features")
+            if not isinstance(page, list):
+                raise ValueError("Wildfire location API response does not contain features")
+            if not page:
+                break
+
+            page_marker = json.dumps(page, sort_keys=True)
+            if page_marker == previous_page:
+                raise ValueError("Wildfire location API pagination repeated a page")
+            previous_page = page_marker
+            for feature in page:
+                attributes = feature.get("attributes") or {}
+                key = _wildfire_location_key(attributes)
+                if key not in locations or not locations[key]:
+                    locations[key] = attributes.get("GEOGRAPHIC_DESCRIPTION")
+            offset += len(page)
+            if (
+                len(page) < WILDFIRE_PAGE_SIZE
+                and not payload.get("exceededTransferLimit", False)
+            ):
+                break
+    except requests.exceptions.RequestException as exc:
+        logger.warning("Could not load wildfire incident locations; using N/A: %s", exc)
+    except Exception as exc:
+        logger.warning("Unexpected error loading wildfire incident locations; using N/A: %s", exc)
+
+    return locations
+
+
+def bc_wildfires_api():
+    """Retrieve current wildfire perimeters whose FIRE_STATUS is not Out."""
+    params = {
+        "where": "FIRE_STATUS <> 'Out'",
+        "outFields": ",".join(WILDFIRE_ATTRIBUTE_FIELDS),
+        "returnGeometry": "true",
+        "outSR": "4326",
+        "f": "pgeojson",
+        "orderByFields": "OBJECTID",
+        "resultRecordCount": WILDFIRE_PAGE_SIZE,
+    }
+    features = []
+    offset = 0
+    previous_page = None
+
+    try:
+        while True:
+            params["resultOffset"] = offset
+            response = requests.get(
+                WILDFIRE_API_URL,
+                params=params,
+                timeout=(10, 60),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Wildfire API returned an invalid response")
+            if payload.get("error"):
+                raise ValueError(f"Wildfire API error: {payload['error']}")
+            page = payload.get("features")
+            if not isinstance(page, list):
+                raise ValueError("Wildfire API response does not contain a features array")
+            if not page:
+                break
+
+            page_marker = json.dumps(page, sort_keys=True)
+            if page_marker == previous_page:
+                raise ValueError("Wildfire API pagination repeated a page")
+            previous_page = page_marker
+            features.extend(page)
+            offset += len(page)
+            if (
+                len(page) < WILDFIRE_PAGE_SIZE
+                and not payload.get("exceededTransferLimit", False)
+            ):
+                break
+
+        records = []
+        for feature in features:
+            props = feature.get("properties") or {}
+            status = props.get("FIRE_STATUS")
+            if str(status).strip().lower() == "out":
+                continue
+            try:
+                geometry = shape(feature["geometry"])
+            except Exception as exc:
+                logger.warning("Skipping wildfire feature with invalid geometry: %s", exc)
+                continue
+            if geometry.geom_type not in {"Polygon", "MultiPolygon"} or geometry.is_empty:
+                logger.warning("Skipping non-polygon or empty wildfire geometry")
+                continue
+
+            record = dict(props)
+            record.update({
+                "event_id": props.get("OBJECTID", props.get("FIRE_NUMBER")),
+                "event_name": props.get("FIRE_NUMBER") or "Unknown wildfire",
+                "event_type": "Wildfire",
+                "order_alert_status": status,
+                "geometry": geometry,
+            })
+            records.append(record)
+
+        if not records:
+            print("No current wildfire perimeters with FIRE_STATUS other than Out")
+            return _empty_wildfire_geodf()
+
+        locations = bc_wildfire_locations_api()
+        for record in records:
+            record["GEOGRAPHIC_DESCRIPTION"] = locations.get(
+                _wildfire_location_key(record)
+            )
+
+        wildfire_gdf = gpd.GeoDataFrame(
+            records, geometry="geometry", crs="EPSG:4326"
+        )
+        print(f"Successfully retrieved {len(wildfire_gdf)} current wildfire perimeters")
+        for record in records:
+            print(
+                f"Wildfire: {wildfire_location_text(record)} | "
+                f"Fire Number: {record.get('FIRE_NUMBER') or 'N/A'} | "
+                f"Status: {record.get('FIRE_STATUS') or 'N/A'}"
+            )
+        return wildfire_gdf
+    except requests.exceptions.RequestException as exc:
+        logger.error("Failed to fetch current wildfire perimeters: %s", exc)
+    except Exception as exc:
+        logger.error("Unexpected error while fetching current wildfire perimeters: %s", exc)
+
+    return _empty_wildfire_geodf()
+
+
 def load_transmission_lines():
     """Load cached transmission lines, or return an empty layer if unavailable."""
     path = os.path.abspath(
@@ -179,15 +411,15 @@ def load_transmission_lines():
         return empty_lines
 
 
-def flag_lines_in_evacuations(lines_gdf, poly_geodf):
-    """Flag lines intersecting evacuation polygons without modifying the polygons."""
+def _flag_lines_in_polygons(lines_gdf, poly_geodf, flag_column):
+    """Flag lines intersecting polygons without modifying the polygons."""
     lines = lines_gdf.copy()
     if lines.empty:
-        lines["in_evacuation"] = pd.Series(index=lines.index, dtype=bool)
+        lines[flag_column] = pd.Series(index=lines.index, dtype=bool)
         return lines
 
     if poly_geodf is None or poly_geodf.empty or "geometry" not in poly_geodf.columns:
-        lines["in_evacuation"] = False
+        lines[flag_column] = False
         return lines
 
     original_index = lines.index
@@ -217,14 +449,37 @@ def flag_lines_in_evacuations(lines_gdf, poly_geodf):
         ].unique()
         flags = np.zeros(len(lines), dtype=bool)
         flags[matched_positions.astype(int)] = True
-        lines["in_evacuation"] = flags
+        lines[flag_column] = flags
     except Exception as exc:
         logger.error(
-            "Could not compare transmission lines with evacuation zones: %s", exc
+            "Could not compare transmission lines for %s: %s", flag_column, exc
         )
-        lines["in_evacuation"] = False
+        lines[flag_column] = False
 
     lines.index = original_index
+    return lines
+
+
+def flag_lines_in_evacuations(lines_gdf, poly_geodf):
+    """Flag lines intersecting evacuation polygons."""
+    return _flag_lines_in_polygons(lines_gdf, poly_geodf, "in_evacuation")
+
+
+def flag_lines_in_wildfires(lines_gdf, wildfire_geodf):
+    """Flag lines intersecting current wildfire perimeters."""
+    return _flag_lines_in_polygons(
+        lines_gdf, filter_active_wildfires(wildfire_geodf), "in_wildfire"
+    )
+
+
+def flag_lines_in_emergencies(lines_gdf, poly_geodf, wildfire_geodf=None):
+    """Combine evacuation and wildfire intersections into one affected flag."""
+    lines = flag_lines_in_evacuations(lines_gdf, poly_geodf)
+    lines = flag_lines_in_wildfires(lines, wildfire_geodf)
+    lines["in_affected"] = (
+        lines["in_evacuation"].fillna(False).astype(bool)
+        | lines["in_wildfire"].fillna(False).astype(bool)
+    )
     return lines
 
 
@@ -259,19 +514,39 @@ def retrieve_site_data():
     return sites
 
 
-def check_sites_in_emergencies(sites_df, poly_geodf):
-    """Check which sites fall within emergency polygons"""
-
-
+def check_sites_in_emergencies(sites_df, poly_geodf, wildfire_geodf=None):
+    """Check which sites fall within evacuation or wildfire polygons."""
     sites_gdf = gpd.GeoDataFrame(
         sites_df,
         geometry=gpd.points_from_xy(sites_df.lon, sites_df.lat),
         crs='EPSG:4326'
     )
 
+    polygon_frames = []
+    for polygons in (poly_geodf, filter_active_wildfires(wildfire_geodf)):
+        if polygons is None or polygons.empty:
+            continue
+        frame = polygons[['event_name', 'event_type', 'geometry']].copy()
+        if frame.crs is None:
+            frame = frame.set_crs(sites_gdf.crs)
+        elif frame.crs != sites_gdf.crs:
+            frame = frame.to_crs(sites_gdf.crs)
+        polygon_frames.append(frame)
+
+    if not polygon_frames:
+        sites_with_events = sites_df.copy()
+        sites_with_events['event_name'] = np.nan
+        sites_with_events['event_type'] = np.nan
+        return sites_with_events
+
+    emergency_polygons = gpd.GeoDataFrame(
+        pd.concat(polygon_frames, ignore_index=True),
+        geometry='geometry',
+        crs=sites_gdf.crs
+    )
     sites_in_emergency = gpd.sjoin(
         sites_gdf,
-        poly_geodf[['event_name', 'event_type', 'geometry']],
+        emergency_polygons,
         how='left',
         predicate='within'
     )
