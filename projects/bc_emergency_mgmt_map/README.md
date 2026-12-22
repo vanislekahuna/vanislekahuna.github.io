@@ -17,7 +17,8 @@ View the product at: [vanislekahuna-github-io.onrender.com](https://vanislekahun
 - **Smart Filtering**: Filter sites by city, event type, event name, or affected status
 - **Dynamic Metrics**: Real-time cards showing total sites and capacity
 - **Spatial Analysis**: Point-in-polygon detection to identify sites within emergency boundaries
-- **Transmission Lines**: Cached BC electrical transmission lines with evacuation-zone highlighting
+- **Current Wildfire Perimeters**: Live non-Out wildfire polygons with red outlines and status-based fills
+- **Transmission Lines**: Cached BC electrical transmission lines with evacuation/wildfire affected-area highlighting
 - **Responsive Design**: Dark mode interface optimized for desktop and mobile
 - **Auto-Zoom**: Map automatically centers on filtered results
 
@@ -29,6 +30,7 @@ View the product at: [vanislekahuna-github-io.onrender.com](https://vanislekahun
 - **Visualization**: Plotly, Dash DataTable
 - **Data Sources**: 
   - BC Emergency Management API (real-time)
+  - BC Wildfire Service ArcGIS FeatureServer (real-time)
   - GitHub-hosted site data (CSV)
   - BC Data Catalogue transmission lines (locally cached GeoJSON)
 - **Deployment**: Render (eu-central-1)
@@ -89,10 +91,13 @@ bc_emergency_mgmt_map/
 
 **`src/utils.py`**
 - `bc_alerts_api()`: Fetches emergency events from BC API
+- `bc_wildfires_api()`: Fetches current non-Out wildfire perimeters from ArcGIS
 - `retrieve_site_data()`: Loads evacuation site data from CSV
-- `check_sites_in_emergencies()`: Performs spatial join to identify affected sites
+- `check_sites_in_emergencies()`: Performs spatial joins for evacuation and wildfire impacts
 - `load_transmission_lines()`: Loads the local transmission-line GeoJSON in EPSG:4326
 - `flag_lines_in_evacuations()`: Flags lines intersecting evacuation polygons
+- `flag_lines_in_wildfires()`: Flags lines intersecting active wildfire perimeters
+- `flag_lines_in_emergencies()`: Combines both sources into the `in_affected` flag
 
 --
 
@@ -103,8 +108,9 @@ bc_emergency_mgmt_map/
 ```
 1. Initial Load:
    bc_alerts_api() → Emergency polygons (GeoDataFrame)
+   bc_wildfires_api() → Current non-Out wildfire polygons (GeoDataFrame)
    retrieve_site_data() → Site coordinates (DataFrame)
-   check_sites_in_emergencies() → Merge data (spatial join)
+   check_sites_in_emergencies() → Merge data (spatial join across both polygon sources)
 
 2. User Interaction:
    Filter change → Callback triggered
@@ -116,7 +122,7 @@ bc_emergency_mgmt_map/
 3. Map Rendering:
    Filtered sites → Calculate bounding box
    → Determine center/zoom
-   → Add polygons (emergency boundaries)
+   → Add polygons (evacuation boundaries + wildfire perimeters)
    → Add markers (affected/unaffected sites)
    → Return Plotly figure
 ```
@@ -443,6 +449,22 @@ Both callbacks return → UI updates
 3. Dashboard automatically uses updated data on next load
 
 
+## Wildfire Perimeters
+
+### Data Source
+
+- **Source**: [BC Data Catalogue - BC Wildfire Fire Perimeters - Current](https://catalogue.data.gov.bc.ca/dataset/bc-wildfire-fire-perimeters-current)
+- **API**: `https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_FirePerimeters_PublicView/FeatureServer/0/query`
+- **Format**: GeoJSON in EPSG:4326, retrieved directly at startup and when **Refresh Data** is clicked. Requests use timeouts and 1,000-feature pagination.
+- Only features with `FIRE_STATUS` other than `Out` are requested and retained. The status filter is also applied at the spatial-analysis boundary.
+
+### Map and Toggle Behavior
+
+- Every retained perimeter has a red outline. Fill colors are translucent red for **Out of Control**, yellow for **Being Held**, and green for **Under Control**; other non-Out statuses use a neutral grey fallback.
+- Tooltips include `FIRE_NUMBER`, `FIRE_SIZE_HECTARES`, `FIRE_STATUS`, `SOURCE`, `TRACK_DATE`, and `LOAD_DATE`. ArcGIS epoch-millisecond dates are displayed as UTC date/time strings.
+- Clicking a perimeter opens its valid HTTP(S) `FIRE_URL` in a new tab using a clientside Dash callback.
+- Wildfire polygons are drawn alongside evacuation polygons. When **Display evacuation zones** is enabled, affected sites from either source are shown in the existing affected-site markers, table, filters, and metric cards; unaffected sites are filtered out. Transmission lines intersecting either source are highlighted through the combined `in_affected` flag, while the base line layer remains visible.
+
 ## Transmission Lines
 
 ### Data Source and Local Cache
@@ -463,11 +485,11 @@ python scripts/fetch_transmission_lines.py
 
 The script uses request timeouts and `startIndex`/`count` pagination, validates the GeoJSON features, checks coordinates against rough BC bounds, and swaps apparent latitude/longitude axis order before saving. It retains every fetched feature and rounds coordinates to five decimal places to limit map payload size. The map uses two aggregated line traces and attaches full hover text at one representative point per segment instead of duplicating it at every vertex. The script prints the final feature count and file size. Run it manually when the source data needs refreshing, then commit the updated GeoJSON; there is no automated or runtime fetch.
 
-### Evacuation-Zone Highlighting
+### Affected-Area Highlighting
 
-All cached lines are always drawn as a thin, low-opacity slate grey base layer (`#64748B`, width 2). Checking **Display evacuation zones** adds a width-4 `#f5d5b5` overlay only for lines whose `in_evacuation` flag is true. Unchecking the box removes the overlay and restores the base-only view. The existing map callback and toggle control this behavior; no separate map or toggle is used.
+All cached lines are always drawn as a thin, low-opacity slate grey base layer (`#64748B`, width 2). Checking **Display evacuation zones** adds a width-4 `#f5d5b5` overlay only for lines whose combined `in_affected` flag is true, meaning they intersect either an evacuation zone or a non-Out wildfire perimeter. Unchecking the box removes the overlay and restores the base-only view. The existing map callback and toggle control this behavior; no separate map or toggle is used.
 
-The footer includes the attribution: “Contains data licensed under the Open Government Licence - British Columbia”, with a link to the BC Data Catalogue dataset page.
+The footer includes the attribution: “Contains data licensed under the Open Government Licence - British Columbia”, with links to the BC Data Catalogue transmission-line and wildfire-perimeter dataset pages.
 
 ## Deployment
 
@@ -540,6 +562,7 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## Acknowledgments
 
 - BC Emergency Management for providing open data
+- BC Wildfire Service for providing current wildfire perimeter data
 - OpenStreetMap contributors for map tiles
 - Plotly/Dash community for excellent documentation
 - All emergency responders and volunteers keeping BC safe
