@@ -670,15 +670,23 @@ app.layout = html.Div([
         ),
         html.Div([
             html.Span(
-                'Contains data licensed under the Open Government Licence - British Columbia. ',
+                'Contains data licensed under the Open Government Licence - British Columbia Data Catalogue: ',
                 style={'color': COLORS['dark_text']}
             ),
             html.A(
-                'BC Data Catalogue: BC Transmission Lines',
+                'BC Evacuation Ordera and Alerts',
+                href='https://catalogue.data.gov.bc.ca/dataset/evacuation-orders-and-alerts',
+                target='_blank',
+                rel='noopener noreferrer',
+                style={'color': COLORS['blue']}
+            ),
+            html.Span(' | ', style={'color': COLORS['dark_text']}),
+            html.A(
+                'BC Transmission Lines',
                 href='https://catalogue.data.gov.bc.ca/dataset/bc-transmission-lines',
                 target='_blank',
                 rel='noopener noreferrer',
-                style={'color': COLORS['lycanroc']}
+                style={'color': COLORS['blue']}
             ),
             html.Span(' | ', style={'color': COLORS['dark_text']}),
             html.A(
@@ -686,7 +694,7 @@ app.layout = html.Div([
                 href='https://catalogue.data.gov.bc.ca/dataset/bc-wildfire-fire-perimeters-current',
                 target='_blank',
                 rel='noopener noreferrer',
-                style={'color': COLORS['lycanroc']}
+                style={'color': COLORS['blue']}
             )
         ], style={
             'fontFamily': FONT_FAMILY_REGULAR,
