@@ -465,7 +465,7 @@ The script uses request timeouts and `startIndex`/`count` pagination, validates 
 
 ### Evacuation-Zone Highlighting
 
-All cached lines are always drawn as a thin, low-opacity blue base layer (`rgba(0,174,255,0.35)`, width 1). Checking **Display evacuation zones** adds a width-3 `#f5d5b5` overlay only for lines whose `in_evacuation` flag is true. Unchecking the box removes the overlay and restores the base-only view. The existing map callback and toggle control this behavior; no separate map or toggle is used.
+All cached lines are always drawn as a thin, low-opacity slate grey base layer (`#64748B`, width 2). Checking **Display evacuation zones** adds a width-4 `#f5d5b5` overlay only for lines whose `in_evacuation` flag is true. Unchecking the box removes the overlay and restores the base-only view. The existing map callback and toggle control this behavior; no separate map or toggle is used.
 
 The footer includes the attribution: “Contains data licensed under the Open Government Licence - British Columbia”, with a link to the BC Data Catalogue dataset page.
 
