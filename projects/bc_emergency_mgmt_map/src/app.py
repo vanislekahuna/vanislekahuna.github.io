@@ -829,7 +829,7 @@ def wildfire_hover_text(row):
         'TRACK_DATE',
         'LOAD_DATE',
     )
-    details = []
+    details = [f"<b>LOCATION</b>: {wildfire_location_text(row)}"]
     for field in fields:
         value = row.get(field)
         if field in {'TRACK_DATE', 'LOAD_DATE'}:

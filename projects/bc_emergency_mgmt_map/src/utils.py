@@ -140,9 +140,16 @@ def bc_alerts_api():
 
 
 WILDFIRE_API_URL = "https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_FirePerimeters_PublicView/FeatureServer/0/query"
+WILDFIRE_LOCATION_API_URL = "https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_ActiveFires_PublicView/FeatureServer/0/query"
 WILDFIRE_PAGE_SIZE = 1000
+WILDFIRE_LOCATION_FIELDS = (
+    "FIRE_YEAR",
+    "FIRE_NUMBER",
+    "GEOGRAPHIC_DESCRIPTION",
+)
 WILDFIRE_ATTRIBUTE_FIELDS = (
     "OBJECTID",
+    "FIRE_YEAR",
     "FIRE_NUMBER",
     "FIRE_SIZE_HECTARES",
     "FIRE_STATUS",
@@ -163,7 +170,7 @@ def _empty_wildfire_geodf():
     empty = gpd.GeoDataFrame(
         {"geometry": []}, geometry="geometry", crs="EPSG:4326"
     )
-    for column in WILDFIRE_ATTRIBUTE_FIELDS + WILDFIRE_EVENT_FIELDS:
+    for column in WILDFIRE_ATTRIBUTE_FIELDS + WILDFIRE_EVENT_FIELDS + ("GEOGRAPHIC_DESCRIPTION",):
         empty[column] = pd.Series(dtype="object")
     return empty
 
@@ -182,6 +189,85 @@ def filter_active_wildfires(wildfire_geodf):
         .str.lower()
     )
     return wildfire_geodf.loc[statuses != "out"].copy()
+
+
+def wildfire_location_text(record):
+    """Return a plain-text incident location or N/A when unavailable."""
+    value = record.get("GEOGRAPHIC_DESCRIPTION")
+    if value is None:
+        return "N/A"
+    try:
+        if pd.isna(value):
+            return "N/A"
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() or "N/A"
+
+
+def _wildfire_location_key(record):
+    year = record.get("FIRE_YEAR")
+    number = record.get("FIRE_NUMBER")
+    return (
+        "" if year is None else str(year),
+        "" if number is None else str(number).strip().upper(),
+    )
+
+
+def bc_wildfire_locations_api():
+    """Retrieve optional incident locations keyed by fire year and number."""
+    params = {
+        "where": "1=1",
+        "outFields": ",".join(WILDFIRE_LOCATION_FIELDS),
+        "returnGeometry": "false",
+        "f": "json",
+        "orderByFields": "OBJECTID",
+        "resultRecordCount": WILDFIRE_PAGE_SIZE,
+    }
+    locations = {}
+    offset = 0
+    previous_page = None
+
+    try:
+        while True:
+            params["resultOffset"] = offset
+            response = requests.get(
+                WILDFIRE_LOCATION_API_URL,
+                params=params,
+                timeout=(10, 60),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Wildfire location API returned an invalid response")
+            if payload.get("error"):
+                raise ValueError(f"Wildfire location API error: {payload['error']}")
+            page = payload.get("features")
+            if not isinstance(page, list):
+                raise ValueError("Wildfire location API response does not contain features")
+            if not page:
+                break
+
+            page_marker = json.dumps(page, sort_keys=True)
+            if page_marker == previous_page:
+                raise ValueError("Wildfire location API pagination repeated a page")
+            previous_page = page_marker
+            for feature in page:
+                attributes = feature.get("attributes") or {}
+                key = _wildfire_location_key(attributes)
+                if key not in locations or not locations[key]:
+                    locations[key] = attributes.get("GEOGRAPHIC_DESCRIPTION")
+            offset += len(page)
+            if (
+                len(page) < WILDFIRE_PAGE_SIZE
+                and not payload.get("exceededTransferLimit", False)
+            ):
+                break
+    except requests.exceptions.RequestException as exc:
+        logger.warning("Could not load wildfire incident locations; using N/A: %s", exc)
+    except Exception as exc:
+        logger.warning("Unexpected error loading wildfire incident locations; using N/A: %s", exc)
+
+    return locations
 
 
 def bc_wildfires_api():
@@ -260,10 +346,22 @@ def bc_wildfires_api():
             print("No current wildfire perimeters with FIRE_STATUS other than Out")
             return _empty_wildfire_geodf()
 
+        locations = bc_wildfire_locations_api()
+        for record in records:
+            record["GEOGRAPHIC_DESCRIPTION"] = locations.get(
+                _wildfire_location_key(record)
+            )
+
         wildfire_gdf = gpd.GeoDataFrame(
             records, geometry="geometry", crs="EPSG:4326"
         )
         print(f"Successfully retrieved {len(wildfire_gdf)} current wildfire perimeters")
+        for record in records:
+            print(
+                f"Wildfire: {wildfire_location_text(record)} | "
+                f"Fire Number: {record.get('FIRE_NUMBER') or 'N/A'} | "
+                f"Status: {record.get('FIRE_STATUS') or 'N/A'}"
+            )
         return wildfire_gdf
     except requests.exceptions.RequestException as exc:
         logger.error("Failed to fetch current wildfire perimeters: %s", exc)

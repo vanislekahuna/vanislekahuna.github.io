@@ -455,13 +455,15 @@ Both callbacks return → UI updates
 
 - **Source**: [BC Data Catalogue - BC Wildfire Fire Perimeters - Current](https://catalogue.data.gov.bc.ca/dataset/bc-wildfire-fire-perimeters-current)
 - **API**: `https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_FirePerimeters_PublicView/FeatureServer/0/query`
+- **Location API**: `https://services6.arcgis.com/ubm4tcTYICKBpist/arcgis/rest/services/BCWS_ActiveFires_PublicView/FeatureServer/0/query` supplies `GEOGRAPHIC_DESCRIPTION`, joined by `FIRE_YEAR` and `FIRE_NUMBER`. Incident names are not used.
 - **Format**: GeoJSON in EPSG:4326, retrieved directly at startup and when **Refresh Data** is clicked. Requests use timeouts and 1,000-feature pagination.
 - Only features with `FIRE_STATUS` other than `Out` are requested and retained. The status filter is also applied at the spatial-analysis boundary.
 
 ### Map and Toggle Behavior
 
 - Every retained perimeter has a red outline. Fill colors are translucent red for **Out of Control**, yellow for **Being Held**, and green for **Under Control**; other non-Out statuses use a neutral grey fallback.
-- Tooltips include `FIRE_NUMBER`, `FIRE_SIZE_HECTARES`, `FIRE_STATUS`, `SOURCE`, `TRACK_DATE`, and `LOAD_DATE`. ArcGIS epoch-millisecond dates are displayed as UTC date/time strings.
+- Tooltips show `LOCATION` from `GEOGRAPHIC_DESCRIPTION` first (`N/A` when unmatched), followed by `FIRE_NUMBER`, `FIRE_SIZE_HECTARES`, `FIRE_STATUS`, `SOURCE`, `TRACK_DATE`, and `LOAD_DATE`. ArcGIS epoch-millisecond dates are displayed as UTC date/time strings.
+- Startup and refresh logs print each wildfire after the evacuation events as `Wildfire: <location> | Fire Number: <number> | Status: <status>`.
 - Clicking a perimeter opens its valid HTTP(S) `FIRE_URL` in a new tab using a clientside Dash callback.
 - Wildfire polygons are drawn alongside evacuation polygons. When **Display evacuation zones** is enabled, affected sites from either source are shown in the existing affected-site markers, table, filters, and metric cards; unaffected sites are filtered out. Transmission lines intersecting either source are highlighted through the combined `in_affected` flag, while the base line layer remains visible.
 
