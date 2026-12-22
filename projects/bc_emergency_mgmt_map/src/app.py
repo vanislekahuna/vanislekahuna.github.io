@@ -29,6 +29,14 @@ print(f"✓ Got {len(sites_df)} sites")
 
 print("Checking affected sites...")
 sites_with_events = check_sites_in_emergencies(sites_df, poly_geodf)
+
+print("Loading transmission lines...")
+transmission_lines = load_transmission_lines()
+transmission_lines = flag_lines_in_evacuations(transmission_lines, poly_geodf)
+print(f"✓ Got {len(transmission_lines)} transmission lines")
+if not transmission_lines.empty:
+    print(f"✓ {int(transmission_lines['in_evacuation'].sum())} lines intersect evacuation zones")
+
 print("✓ Initialization complete")
 
 # Color mapping for event types
@@ -644,7 +652,24 @@ app.layout = html.Div([
                 'textDecoration': 'none',
                 'fontWeight': 'normal'
             }
-        )
+        ),
+        html.Div([
+            html.Span(
+                'Contains data licensed under the Open Government Licence - British Columbia. ',
+                style={'color': COLORS['dark_text']}
+            ),
+            html.A(
+                'BC Data Catalogue: BC Transmission Lines',
+                href='https://catalogue.data.gov.bc.ca/dataset/bc-transmission-lines',
+                target='_blank',
+                rel='noopener noreferrer',
+                style={'color': COLORS['lycanroc']}
+            )
+        ], style={
+            'fontFamily': FONT_FAMILY_REGULAR,
+            'fontSize': '12px',
+            'marginTop': '8px'
+        })
     ], style={
         'padding': '20px',
         'paddingTop': '10px',
@@ -663,6 +688,71 @@ style={
 })
 
 
+def transmission_line_parts(geometry):
+    if geometry is None or geometry.is_empty:
+        return []
+    if geometry.geom_type == 'LineString':
+        return [geometry]
+    if geometry.geom_type == 'MultiLineString':
+        return list(geometry.geoms)
+    if geometry.geom_type == 'GeometryCollection':
+        return [
+            part
+            for child in geometry.geoms
+            for part in transmission_line_parts(child)
+        ]
+    print(f"Skipping non-line transmission geometry: {geometry.geom_type}")
+    return []
+
+
+def transmission_hover_text(row):
+    details = []
+    for column, value in row.items():
+        if column in {'geometry', 'in_evacuation'}:
+            continue
+        if value is None:
+            continue
+        try:
+            if pd.isna(value):
+                continue
+        except (TypeError, ValueError):
+            pass
+        details.append(f"{column}: {value}")
+    if not details:
+        return '<b>BC transmission line</b>'
+    return '<b>BC transmission line</b><br>' + '<br>'.join(details)
+
+
+def transmission_line_trace(lines_gdf, color, width, name):
+    lons = []
+    lats = []
+    hovertext = []
+    for _, row in lines_gdf.iterrows():
+        text = transmission_hover_text(row)
+        for part in transmission_line_parts(row.geometry):
+            coordinates = list(part.coords)
+            hover_index = len(coordinates) // 2
+            for index, coordinate in enumerate(coordinates):
+                lons.append(coordinate[0])
+                lats.append(coordinate[1])
+                hovertext.append(text if index == hover_index else None)
+            lons.append(None)
+            lats.append(None)
+            hovertext.append(None)
+
+    return go.Scattermapbox(
+        lon=lons,
+        lat=lats,
+        mode='lines',
+        line=dict(color=color, width=width),
+        name=name,
+        hoverinfo='text',
+        hovertext=hovertext,
+        showlegend=False
+    )
+
+
+
 # ============================================================================
 # CALLBACKS
 # ============================================================================
@@ -675,9 +765,15 @@ style={
 )
 def refresh_emergency_data(n_clicks):
     """Refresh emergency data from API"""
+    global transmission_lines
     # In real implementation, fetch from API here
     print("Fetching emergency data from function...")
     poly_geodf_new = bc_alerts_api()
+    if not transmission_lines.empty:
+        transmission_lines = flag_lines_in_evacuations(
+            transmission_lines.drop(columns=['in_evacuation'], errors='ignore'),
+            poly_geodf_new
+        )
 
     print("Fetching site data from function...")
     sites_with_events_new = check_sites_in_emergencies(sites_df, poly_geodf_new)
@@ -805,6 +901,16 @@ def update_map_and_table(city_filter, event_type_filter, facility_type_filter,
     # Create map figure
     fig = go.Figure()
 
+    if not transmission_lines.empty:
+        fig.add_trace(
+            transmission_line_trace(
+                transmission_lines,
+                color='#64748B',
+                width=2,
+                name='BC transmission lines'
+            )
+        )
+
     # Add emergency polygons
     for idx, row in poly_data.iterrows():
         # coords = list(row.geometry.exterior.coords)
@@ -845,6 +951,20 @@ def update_map_and_table(city_filter, event_type_filter, facility_type_filter,
                       showlegend=False
                   )
                 )
+
+    if 'affected' in (affected_toggle or []) and not transmission_lines.empty:
+        highlighted_lines = transmission_lines[
+            transmission_lines['in_evacuation'] == True
+        ]
+        if not highlighted_lines.empty:
+            fig.add_trace(
+                transmission_line_trace(
+                    highlighted_lines,
+                    color=COLORS['lycanroc'],
+                    width=4,
+                    name='Transmission lines in evacuation zones'
+                )
+            )
 
     # Add radius circle if user location exists
     if user_lat and user_lon:
