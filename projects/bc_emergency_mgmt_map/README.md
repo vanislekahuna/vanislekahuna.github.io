@@ -70,10 +70,16 @@ bc_emergency_mgmt_map/
 │   └── utils.py            # Helper functions (API calls, spatial analysis)
 │
 ├── scripts/
-│   └── fetch_transmission_lines.py  # Manual WFS cache refresh
+│   ├── fetch_transmission_lines.py  # Manual WFS cache refresh
+│   ├── fetch_fire_history.py        # Historical wildfire ETL CLI
+│   └── fire_history_etl.py          # Testable ETL implementation
+│
+├── tests/
+│   └── test_fire_history_etl.py     # Offline ETL and cache-loader tests
 │
 ├── data/
-│   └── transmission_lines.geojson   # Cached transmission-line layer
+│   ├── transmission_lines.geojson   # Cached transmission-line layer
+│   └── fire_history/                # Generated, ignored ETL caches
 │
 ├── requirements.txt        # Python dependencies
 ├── runtime.txt            # Python version for deployment
@@ -95,6 +101,7 @@ bc_emergency_mgmt_map/
 - `retrieve_site_data()`: Loads evacuation site data from CSV
 - `check_sites_in_emergencies()`: Performs spatial joins for evacuation and wildfire impacts
 - `load_transmission_lines()`: Loads the local transmission-line GeoJSON in EPSG:4326
+- `load_fire_history()`: Loads complete local historical web partitions in EPSG:4326 without external requests
 - `flag_lines_in_evacuations()`: Flags lines intersecting evacuation polygons
 - `flag_lines_in_wildfires()`: Flags lines intersecting active wildfire perimeters
 - `flag_lines_in_emergencies()`: Combines both sources into the `in_affected` flag
@@ -466,6 +473,146 @@ Both callbacks return → UI updates
 - Startup and refresh logs print each wildfire after the evacuation events as `Wildfire: <location> | Fire Number: <number> | Status: <status>`.
 - Clicking a perimeter opens its valid HTTP(S) `FIRE_URL` in a new tab using a clientside Dash callback.
 - Wildfire polygons are drawn alongside evacuation polygons. When **Display evacuation zones** is enabled, affected sites from either source are shown in the existing affected-site markers, table, filters, and metric cards; unaffected sites are filtered out. Transmission lines intersecting either source are highlighted through the combined `in_affected` flag, while the base line layer remains visible.
+
+## Historical Wildfire ETL
+
+### Purpose and application boundary
+
+`scripts/fetch_fire_history.py` builds a local historical wildfire cache from BC's official geospatial APIs. It is an API ETL, not an HTML scraper. The analytical and web caches are read from disk; Dash callbacks do not query the historical WFS or ArcGIS service. `src/app.py` loads the available web partitions into `fire_history_geodf` at startup, without changing the dashboard layout or existing current-wildfire behavior.
+
+Set `FIRE_HISTORY_YEARS` to a comma-separated list such as `2020,2021,2022` to limit startup memory. If it is unset, all complete web partitions are loaded. A missing cache logs an informational message and returns an empty GeoDataFrame; an invalid year setting fails clearly. Incomplete or unreadable partitions are logged and skipped rather than treated as valid cache data. Restart the Dash process after generating or changing partitions; the existing refresh button does not fetch or reload historical data.
+
+### Verified source and retrieval metadata
+
+Metadata was verified on **2026-12-27** using small official metadata/sample requests:
+
+- **Catalogue dataset**: [BC Wildfire Fire Perimeters - Historical](https://catalogue.data.gov.bc.ca/dataset/bc-wildfire-fire-perimeters-historical), dataset ID `22c7cb44-1463-48f7-8e47-88857f207702`.
+- **Catalogue API**: `https://catalogue.data.gov.bc.ca/api/3/action/package_show?id=bc-wildfire-fire-perimeters-historical`.
+- **Primary feature API (all ingestion)**: WFS 2.0.0 at `https://openmaps.gov.bc.ca/geo/pub/WHSE_LAND_AND_NATURAL_RESOURCE.PROT_HISTORICAL_FIRE_POLYS_SP/ows`.
+- **WFS type name**: `pub:WHSE_LAND_AND_NATURAL_RESOURCE.PROT_HISTORICAL_FIRE_POLYS_SP`.
+- **WFS schema request**: the same endpoint with `service=WFS&request=DescribeFeatureType&version=2.0.0&typeNames=pub:WHSE_LAND_AND_NATURAL_RESOURCE.PROT_HISTORICAL_FIRE_POLYS_SP`.
+- **ArcGIS metadata**: `https://delivery.maps.gov.bc.ca/arcgis/rest/services/whse/bcgw_pub_whse_land_and_natural_resource/MapServer/6?f=json`. Layer 6 is `BC Wildfire Fire Perimeters - Historical`, feature class `WHSE_LAND_AND_NATURAL_RESOURCE.PROT_HISTORICAL_FIRE_POLYS_SP`.
+- **Available-year metadata only**: `https://delivery.maps.gov.bc.ca/arcgis/rest/services/whse/bcgw_pub_whse_land_and_natural_resource/MapServer/6/query` with `returnDistinctValues=true`, `outFields=FIRE_YEAR`, and `returnGeometry=false`. This small query is used only by `list --available`; WFS remains the sole feature-ingestion API because WFS has no distinct-year operation.
+
+The WFS capabilities and sample responses verified JSON GeoJSON output, `CQL_FILTER` server-side year filtering, `startIndex`/`count` pagination, `sortBy=OBJECTID`, `numberMatched`/`numberReturned`, and declared CRS metadata. The default/source CRS is **EPSG:3005 (NAD83 / BC Albers)**; EPSG:4326 is also supported. Sample EPSG:3005 coordinates were easting/northing and sample EPSG:4326 coordinates were longitude/latitude. No coordinate swap is applied. WFS reports `PagingIsTransactionSafe=FALSE`, so the ETL uses stable ordering, consistent totals, page hashes, OBJECTID checks, and checksum-verified checkpoints; a changing or repeated page fails instead of silently publishing inconsistent data.
+
+ArcGIS metadata independently reported `maxRecordCount=1000`, supported query formats `JSON, geoJSON, PBF`, pagination support, and source spatial reference `wkid=102190`, `latestWkid=3005`. Its distinct-year response contained 1917–2024 at verification time; this is metadata, not a hard-coded ETL year list.
+
+The catalogue states that the dataset contains seasons before the current year, may be updated periodically, and merges the previous year's perimeters on **April 1**. No fixed refresh schedule is encoded. The licence is **Open Government Licence - British Columbia**. The catalogue explicitly says the perimeters are **not to be used for legal purposes**.
+
+### Verified fields and schema mapping
+
+The WFS `DescribeFeatureType` and ArcGIS layer metadata confirm these fields; the ETL does not assume a generic fire schema:
+
+| Field | Meaning and treatment |
+| --- | --- |
+| `FIRE_YEAR` | Required integer fire year; server-filtered and checked again on every feature. |
+| `FIRE_NUMBER` | Required string fire identifier; retained as a string. |
+| `VERSION_NUMBER` | Nullable integer version; every version is retained. |
+| `OBJECTID` | Required integer source row identifier; duplicates are rejected as integrity/pagination errors. |
+| `FIRE_SIZE_HECTARES` | Source-reported fire size in hectares; retained unchanged as a numeric value. |
+| `FEATURE_AREA_SQM` | Source-reported polygon area in square metres; retained. |
+| `FEATURE_LENGTH_M` | Source-reported perimeter length in metres; retained. |
+| `SHAPE` | Polygon/multi-polygon geometry; full-resolution analytical geometry is retained. |
+
+Cause, label, source, GPS/load/fire dates, creation method, feature code, and other returned scalar attributes are also retained. `calc_area_ha` and `calc_length_m` are derived from geometry in EPSG:3005; they do not overwrite the source-reported fields. `duplicate_fire_number` and `duplicate_version` flags make repeated identifiers and overlapping versions visible. Source date strings are preserved.
+
+### Installation and CLI
+
+Use Python 3.11 or newer and install the project dependencies, including the pinned GeoParquet dependency:
+
+```bash
+cd projects/bc_emergency_mgmt_map
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Examples (run from `projects/bc_emergency_mgmt_map`):
+
+```bash
+# Metadata-only year listing and local partition inventory
+python scripts/fetch_fire_history.py list --available
+python scripts/fetch_fire_history.py list --cached
+
+# Schema plus a two-feature sample; creates no files
+python scripts/fetch_fire_history.py fetch --year 1917 --dry-run --sample-size 2
+
+# One year, with explicit reliability settings
+python scripts/fetch_fire_history.py fetch --year 2020 --page-size 500 --timeout 60 --retries 3
+
+# Inclusive range; valid existing partitions are skipped
+python scripts/fetch_fire_history.py fetch --start-year 2019 --end-year 2021
+
+# Explicitly rebuild stale or existing partitions
+python scripts/fetch_fire_history.py fetch --year 2020 --stale-days 30
+python scripts/fetch_fire_history.py fetch --year 2020 --force
+
+# Alternate output and web-export settings
+python scripts/fetch_fire_history.py fetch --year 2020 \
+  --output-dir /tmp/fire-history \
+  --simplify-tolerance 10 --coordinate-precision 5
+```
+
+`--page-size`, `--timeout`, `--retries`, `--backoff-factor`, `--max-backoff`, `--request-delay`, and `--output-dir` are configurable. Requests are sequential and include a descriptive User-Agent. Retries use bounded exponential backoff with jitter; HTTP 429 and transient 5xx responses are retryable, while other client errors fail immediately. The CLI returns nonzero on request, validation, checkpoint, or publication failure. There is no implicit all-history command.
+
+### Output layout and manifests
+
+```text
+data/fire_history/
+├── raw/fire_year=<year>/
+│   ├── checkpoint.json
+│   └── pages/page_*.json
+├── processed/fire_year=<year>/
+│   ├── data.parquet
+│   └── manifest.json
+├── web/fire_year=<year>/
+│   ├── data.parquet
+│   └── manifest.json
+└── aggregates/                 # Reserved for a separately approved derived analysis
+```
+
+Raw pages and checkpoints are ignored by git. Each raw page is written before its checkpoint update and has a SHA-256 checksum. A resume verifies the checkpoint schema, year, endpoint, page size, page inventory, hashes, totals, and OBJECTIDs. Orphaned, missing, repeated, or corrupted pages require `--force`; they are never silently accepted. A complete raw checkpoint can rebuild a missing processed partition without another feature download.
+
+Processed and web partitions are staged in sibling temporary directories and published with an atomic directory replacement. The manifest is written last and contains the source endpoint/query parameters, retrieval timestamp, fire year, feature count, original and stored CRS, schema version/mapping, validation results, and Parquet byte count/SHA-256. A failed publication preserves the previous valid partition. ETL publication and inventory checks require a complete manifest and matching file integrity information; the Dash loader also requires a complete supported manifest and a readable Parquet file with a declared CRS.
+
+### CRS, geometry, and duplicate rules
+
+- Analytical GeoParquet is full-resolution **EPSG:3005**. Area and length are calculated there, not in geographic degrees.
+- Web GeoParquet is derived only after the analytical partition is published. It uses Shapely `simplify(..., preserve_topology=True)` in EPSG:3005 (default **10 m**), transforms locally to **EPSG:4326**, and rounds x/y to **5 decimal places**. Simplification is per feature and does not dissolve features or guarantee shared topology between separate fires. Analytical geometries are not simplified or rounded.
+- The declared response CRS is required. Coordinates are screened against broad BC envelopes in EPSG:3005 and EPSG:4326; suspicious bounds, non-finite coordinates, or axis-order problems fail loudly. The envelopes are validation checks, not a clip.
+- Null/empty geometries retain their attributes with null geometry and are counted. Invalid polygons are repaired explicitly with logged `buffer(0)`; repair counts and unresolved cases are recorded. Malformed or non-polygonal source geometries fail rather than being silently discarded.
+- Missing/mismatched years and duplicate OBJECTIDs fail the partition. Repeated pages, changing totals, and checksum failures also fail. Duplicate `FIRE_NUMBER` values and overlapping `VERSION_NUMBER` values are retained and flagged; no latest-version selection, dissolve, or attribute loss is performed.
+- Source-versus-calculated area/length differences are reported as validation warnings because historical source measurements can be rounded or otherwise inconsistent.
+
+### Incremental refresh and deployment cache
+
+By default, a selected year with valid processed and web partitions is skipped. A missing processed partition is fetched; a missing or explicitly stale web partition is rebuilt locally from the analytical Parquet. `--stale-days N` opts into age-based staleness, and `--force` rebuilds the selected raw checkpoint and both outputs. This avoids downloading unrelated years or the entire history.
+
+**Render's filesystem is ephemeral.** Generated files are ignored and are not currently committed or automatically downloaded during the Render build. Consequently, a fresh Render instance has no historical cache until a deployment mechanism is approved and configured. Choose one of these explicitly before relying on historical data in production:
+
+1. Build-time generation for a small, approved set of years with a persistent cache/artifact mechanism.
+2. A release artifact or persistent object storage containing validated processed/web partitions, downloaded during deployment.
+3. Deliberately committing small reviewed web partitions after measuring repository size and changing the ignore policy.
+
+Until then, the application preserves its existing behavior and logs that the historical cache is missing. The local-only loader needs no additional Render outbound domain. If build-time generation is selected, separately approve and add the required WFS/ArcGIS domains to `render.yaml`; do not broaden outbound access for the cache loader itself. The manual workflow at `.github/workflows/fire-history-etl.yml` is `workflow_dispatch` only, defaults to a non-writing dry run, has no schedule, and never commits generated data. When explicitly run with `dry_run=false`, it can upload processed/web files as a short-lived GitHub artifact for review; this is not a deployment or a commit.
+
+### Reproduction, validation, and limitations
+
+```bash
+# Offline tests; no network required
+python -m unittest discover -s tests -v
+
+# Small live metadata/sample check
+python scripts/fetch_fire_history.py fetch --year 1917 --dry-run --sample-size 2
+
+# Inspect a generated cache and its integrity manifests
+python scripts/fetch_fire_history.py list --cached --output-dir /tmp/fire-history
+```
+
+A limited live end-to-end smoke test was run for **1917**, after a hits-only query reported one feature. It fetched one WFS page, published and reread both GeoParquet outputs, verified their manifests/CRS/checksums, and loaded the web partition through `load_fire_history()`. A second identical invocation skipped the valid partitions without refetching features, and `list --cached` reported both partitions valid. The temporary output occupied about **96 KiB** on disk (22,252-byte analytical Parquet and 18,850-byte web Parquet) and was removed. No full historical download was run and no generated data was committed.
+
+Historical accuracy and completeness vary by source and season. These perimeters are not legal, survey-grade, or emergency-response authoritative data. WFS pagination is not transaction-safe, source totals can change during a run, and invalid/empty historical records may require review. Run only one ETL writer per output directory; checkpointing does not provide cross-process locking. Web simplification is for mapping only, not area/length analysis. The optional transmission-line kilometre aggregate is intentionally not implemented in this change; it requires a separate review of corridor/owner fields and approval after the core cache is adopted.
 
 ## Transmission Lines
 

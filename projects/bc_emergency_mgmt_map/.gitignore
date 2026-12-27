@@ -200,3 +200,7 @@ products/*
 *.asc
 *.csv
 *.parquet
+
+# Generated historical wildfire ETL caches and smoke-test output
+data/fire_history/
+data/fire-history-smoke.*

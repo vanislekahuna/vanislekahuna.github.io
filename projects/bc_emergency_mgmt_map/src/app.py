@@ -27,6 +27,10 @@ print("Fetching current wildfire perimeters...")
 wildfire_geodf = filter_active_wildfires(bc_wildfires_api())
 print(f"✓ Got {len(wildfire_geodf)} current wildfire perimeters")
 
+print("Loading historical wildfire cache...")
+fire_history_geodf = load_fire_history()
+print(f"✓ Got {len(fire_history_geodf)} historical wildfire records")
+
 print("Fetching sites data...")
 sites_df = retrieve_site_data()
 print(f"✓ Got {len(sites_df)} sites")

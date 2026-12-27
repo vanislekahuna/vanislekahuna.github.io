@@ -3,6 +3,7 @@ import json
 import requests
 import os
 import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import geopandas as gpd
@@ -369,6 +370,77 @@ def bc_wildfires_api():
         logger.error("Unexpected error while fetching current wildfire perimeters: %s", exc)
 
     return _empty_wildfire_geodf()
+
+
+def _selected_fire_history_years():
+    value = os.environ.get("FIRE_HISTORY_YEARS", "").strip()
+    if not value:
+        return None
+    years = set()
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            year = int(part)
+        except ValueError as exc:
+            raise ValueError(
+                "FIRE_HISTORY_YEARS must be a comma-separated list of years"
+            ) from exc
+        if year < 1 or year > 9999:
+            raise ValueError(f"Invalid FIRE_HISTORY_YEARS value: {year}")
+        years.add(year)
+    return years
+
+
+def load_fire_history(cache_root=None):
+    """Load complete local web partitions without contacting external services."""
+    root = Path(cache_root) if cache_root is not None else Path(__file__).resolve().parents[1] / "data" / "fire_history"
+    web_root = root / "web"
+    empty = gpd.GeoDataFrame(
+        {
+            "FIRE_YEAR": pd.Series(dtype="int64"),
+            "FIRE_NUMBER": pd.Series(dtype="object"),
+            "geometry": [],
+        },
+        geometry="geometry",
+        crs="EPSG:4326",
+    )
+    selected_years = _selected_fire_history_years()
+    if not web_root.exists():
+        logger.info("Historical wildfire web cache missing at %s; continuing without it", web_root)
+        return empty
+
+    frames = []
+    for manifest_path in sorted(web_root.glob("fire_year=*/manifest.json")):
+        partition = manifest_path.parent
+        try:
+            year = int(partition.name.split("=", 1)[1])
+            if selected_years is not None and year not in selected_years:
+                continue
+            with manifest_path.open(encoding="utf-8") as source_file:
+                manifest = json.load(source_file)
+            if manifest.get("status") != "complete" or manifest.get("schema_version") != "1.0":
+                raise ValueError("partition manifest is not complete or uses an unsupported schema")
+            if manifest.get("stored_crs") != "EPSG:4326":
+                raise ValueError("web partition manifest does not declare EPSG:4326")
+            frame = gpd.read_parquet(partition / "data.parquet")
+            if frame.crs is None or frame.crs.to_epsg() != 4326:
+                raise ValueError("web partition does not contain declared EPSG:4326 geometry")
+            frame = frame.to_crs("EPSG:4326")
+            if "FIRE_YEAR" in frame.columns and not frame.empty:
+                if any(int(value) != year for value in frame["FIRE_YEAR"]):
+                    raise ValueError("partition year does not match its contents")
+            frames.append(frame)
+        except Exception as exc:
+            logger.error("Could not load historical wildfire partition %s: %s", partition, exc)
+    if not frames:
+        return empty
+    return gpd.GeoDataFrame(
+        pd.concat(frames, ignore_index=True),
+        geometry="geometry",
+        crs="EPSG:4326",
+    )
 
 
 def load_transmission_lines():
